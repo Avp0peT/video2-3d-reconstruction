@@ -187,12 +187,16 @@ def test_the_geometry_route_recovers_a_known_map():
     assert result.point_mapping is not None
 
 
-def test_geometric_route_abstains_on_a_degenerate_image():
-    """A method that needs a control triple must say so rather than guess."""
+def test_geometric_route_returns_a_line_witness_without_a_control_triangle():
+    """The geometric extension decides a line without claiming an area code."""
     collinear = np.array([[0, 0], [1, 1], [2, 2], [3, 3]])
     result = affine_equivalent_exact(collinear, collinear)
-    assert result.undecided is True
-    assert "degenerate" in result.reason or "collinear" in result.reason
+    assert result.undecided is False and result.equivalent is True
+    assert result.control_triple is None
+    assert result.matrix is not None and result.translation is not None
+    assert result.matrix[0][0]*result.matrix[1][1]-result.matrix[0][1]*result.matrix[1][0] != 0
+    assert set(result.point_mapping) == set(range(4))
+    assert set(result.point_mapping.values()) == set(range(4))
 
 
 # --------------------------------------------------------------------------- #
@@ -294,8 +298,8 @@ def test_default_budget_is_finite():
 def test_geometric_route_dependencies():
     """The cross-check is only a cross-check if the two routes share no machinery.
 
-    Checked on the parsed imports of ``geometric.py``: it may use the geometry layer and the
-    coordinate coercion, and nothing else from this package.
+    Checked on the parsed imports of ``geometric.py``: only exact input validation
+    is shared. Orientation is local rational arithmetic, not a float geometry helper.
     """
     import ast
     import pathlib as _pathlib
@@ -323,7 +327,8 @@ def test_geometric_route_dependencies():
     }
     offenders = {name for name in imported if name.strip(".").split(".")[-1] in forbidden}
     assert not offenders, f"the geometric oracle must not import {offenders}"
-    assert any("geometry" in name for name in imported), "it should use the geometry layer"
+    local_imports = {name for name in imported if name.startswith('.')}
+    assert local_imports == {'.validation', '.validation.ExactPoints', '.validation._as_exact_points'}
     assert any("validation" in name for name in imported), "one shared coordinate coercion"
 
 

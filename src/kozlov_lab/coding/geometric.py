@@ -3,18 +3,14 @@
 Why a separate module
 ---------------------
 The point of this route is to be a **cross-check**, so it must not share machinery with the
-thing it checks.  Its dependencies are deliberately narrow:
-
-* :func:`~kozlov_lab.geometry.signed_double_area` — the Phase 1 geometry layer, reviewed and
-  tested long before any of this existed;
-* :func:`~kozlov_lab.coding.validation._as_exact_points` — so that "what counts as exact
-  input" has **one** definition rather than two.
+thing it checks.  It uses :func:`~kozlov_lab.coding.validation._as_exact_points` to share exact-input
+validation. Orientation is evaluated directly on the resulting rational coordinates.
 
 It imports **nothing** from :mod:`~kozlov_lab.coding.exact`,
 :mod:`~kozlov_lab.coding.numeric`, :mod:`~kozlov_lab.coding.model` or
 :mod:`~kozlov_lab.coding.equivalence`.  In particular it never constructs a
 :class:`~kozlov_lab.coding.model.RatioEntry`, never looks at ``T_A``, and never computes a
-ratio.  It answers one question: *is there an affine map carrying one point set onto the
+area-code ratio. It answers one question: *is there an invertible affine map carrying one point set onto the
 other?* — and if so, it returns the map.
 
 Why not enumerate the ``n!`` point bijections
@@ -25,7 +21,8 @@ non-degenerate triples of ``Y``; solve for ``M, t`` exactly; then test whether t
 of all of ``X`` reproduce ``Y`` as a **set**.  The set comparison needs no correspondence
 guess: with exact rational arithmetic, ``sorted(T(X)) == sorted(Y)`` is an exact equality.
 
-Complexity is ``O(n^3)`` candidate maps, each verified in ``O(n)`` — instead of ``n!``.
+Rank one uses the two possible orders of endpoint-normalized line coordinates.
+Rank zero uses a translation. These are geometric decisions independent of area codes.
 """
 
 from __future__ import annotations
@@ -33,9 +30,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from fractions import Fraction
 import itertools
+import math
+import time
 from typing import Any, Mapping, Sequence
 
-from ..geometry.affine_frame import signed_double_area
 from .validation import ExactPoints, _as_exact_points
 
 __all__ = [
@@ -58,8 +56,10 @@ class GeometricWitness:
     matrix: tuple[tuple[Fraction, Fraction], tuple[Fraction, Fraction]]
     translation: tuple[Fraction, Fraction]
     point_mapping: Mapping[int, int]
-    control_triples: tuple[tuple[int, int, int], tuple[int, int, int]]
+    control_triples: tuple[tuple[int, int, int], tuple[int, int, int]] | None
     n_points: int
+    affine_rank: int = 2
+    control_points: tuple[tuple[int, ...], tuple[int, ...]] | None = None
 
     @property
     def determinant(self) -> Fraction:
@@ -72,13 +72,62 @@ class GeometricWitness:
         )
 
     def verify(self, x: ExactPoints, y: ExactPoints) -> bool:
-        """Re-apply the map and re-check the correspondence.  O(n), exact."""
-        if len(x) != len(y):
+        """Check an exact, invertible map and its full indexed witness."""
+        n = len(x)
+        if type(self.n_points) is not int or self.n_points != n or n != len(y) or not n:
             return False
-        for source_index, target_index in self.point_mapping.items():
-            if self.apply(x[source_index]) != y[target_index]:
+        if len(set(x)) != n or len(set(y)) != n:
+            return False
+        rank = self.affine_rank
+        if type(rank) is not int or rank not in (0, 1, 2):
+            return False
+        if len(_affine_basis(x)) != rank + 1 or len(_affine_basis(y)) != rank + 1:
+            return False
+        if not isinstance(self.point_mapping, Mapping) or len(self.point_mapping) != n:
+            return False
+        for source, target in self.point_mapping.items():
+            if type(source) is not int or type(target) is not int:
                 return False
-        return True
+            if not (0 <= source < n and 0 <= target < n):
+                return False
+        if len(set(self.point_mapping.values())) != n:
+            return False
+
+        controls = self.control_points
+        if rank == 2:
+            if self.control_triples is None:
+                return False
+            if controls is None:
+                controls = self.control_triples  # witnesses from the original rank-two API
+            if self.control_triples != controls:
+                return False
+        elif self.control_triples is not None:
+            return False
+        if not isinstance(controls, tuple) or len(controls) != 2:
+            return False
+        for indices in controls:
+            if not isinstance(indices, tuple) or len(indices) != rank + 1:
+                return False
+            if any(type(index) is not int or not 0 <= index < n for index in indices):
+                return False
+            if len(set(indices)) != len(indices):
+                return False
+        source_ids, target_ids = controls
+        if tuple(self.point_mapping[index] for index in source_ids) != target_ids:
+            return False
+        if rank == 2 and _signed_double_area(*(x[index] for index in source_ids)) == 0:
+            return False
+        if not isinstance(self.matrix, tuple) or len(self.matrix) != 2:
+            return False
+        if any(not isinstance(row, tuple) or len(row) != 2 for row in self.matrix):
+            return False
+        if not isinstance(self.translation, tuple) or len(self.translation) != 2:
+            return False
+        if any(type(value) not in (int, Fraction) for row in (*self.matrix, self.translation) for value in row):
+            return False
+        if self.determinant == 0:
+            return False
+        return all(self.apply(x[source]) == y[target] for source, target in self.point_mapping.items())
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -86,7 +135,10 @@ class GeometricWitness:
             "translation": [str(value) for value in self.translation],
             "determinant": str(self.determinant),
             "point_mapping": dict(sorted(self.point_mapping.items())),
-            "control_triples": [list(self.control_triples[0]), list(self.control_triples[1])],
+            "control_triples": [list(indices) for indices in self.control_triples] if self.control_triples else None,
+            "control_points": [list(indices) for indices in (self.control_points or self.control_triples)]
+            if (self.control_points or self.control_triples) else None,
+            "affine_rank": self.affine_rank,
             "n_points": self.n_points,
         }
 
@@ -109,6 +161,8 @@ class AffineEquivalenceVerdict:
     witness: GeometricWitness | None
     candidates_tried: int
     reason: str
+    affine_rank: int | None = None
+    control_points: tuple[tuple[int, ...], tuple[int, ...]] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -117,6 +171,8 @@ class AffineEquivalenceVerdict:
             "undecided": self.undecided,
             "candidates_tried": self.candidates_tried,
             "reason": self.reason,
+            "affine_rank": self.affine_rank,
+            "control_points": [list(indices) for indices in self.control_points] if self.control_points else None,
             "witness": self.witness.as_dict() if self.witness else None,
         }
 
@@ -136,7 +192,7 @@ class AffineEquivalenceVerdict:
 def solve_affine_from_three(
     source: Sequence[Sequence[Fraction]], target: Sequence[Sequence[Fraction]]
 ) -> tuple[tuple[tuple[Fraction, Fraction], tuple[Fraction, Fraction]], tuple[Fraction, Fraction]] | None:
-    """Solve ``M u = du`` and ``M v = dv`` exactly, or ``None`` if degenerate.
+    """Solve for an invertible affine map, or return ``None`` if either frame is degenerate.
 
     With ``u = s1 - s0``, ``v = s2 - s0`` (columns of ``U``) and ``du``, ``dv`` the matching
     target differences (columns of ``D``), the map is ``M = D U^{-1}``:
@@ -154,7 +210,7 @@ def solve_affine_from_three(
     dv = (target[2][0] - target[0][0], target[2][1] - target[0][1])
 
     det = u[0] * v[1] - u[1] * v[0]
-    if det == 0:
+    if det == 0 or du[0] * dv[1] - du[1] * dv[0] == 0:
         return None
 
     matrix = (
@@ -171,149 +227,151 @@ def solve_affine_from_three(
     return matrix, translation
 
 
-def _non_degenerate_triples(points: ExactPoints) -> list[tuple[int, int, int]]:
-    return [
-        triple
-        for triple in itertools.combinations(range(len(points)), 3)
-        if signed_double_area(points[triple[0]], points[triple[1]], points[triple[2]]) != 0
-    ]
+def _signed_double_area(
+    a: Sequence[Fraction], b: Sequence[Fraction], c: Sequence[Fraction]
+) -> Fraction:
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 
 
-def _recover_mapping(
-    x: ExactPoints, y: ExactPoints, matrix: Any, translation: Any
-) -> dict[int, int] | None:
-    """Recover the bijection induced by the map, or ``None`` when it is not unique."""
-    remaining = list(range(len(y)))
-    mapping: dict[int, int] = {}
-    for index, point in enumerate(x):
-        image = (
-            matrix[0][0] * point[0] + matrix[0][1] * point[1] + translation[0],
-            matrix[1][0] * point[0] + matrix[1][1] * point[1] + translation[1],
-        )
-        hits = [candidate for candidate in remaining if y[candidate] == image]
-        if len(hits) != 1:
-            return None  # zero hits cannot happen here; two hits means duplicate coordinates
-        mapping[index] = hits[0]
-        remaining.remove(hits[0])
-    return mapping
+def _affine_basis(points: ExactPoints, check=lambda: None) -> tuple[int, ...]:
+    for second in range(1, len(points)):
+        check()
+        if points[second] != points[0]:
+            break
+    else:
+        return (0,)
+    for third in range(second + 1, len(points)):
+        check()
+        if _signed_double_area(points[0], points[second], points[third]) != 0:
+            return (0, second, third)
+    return (0, second)
 
 
-def find_exact_affine_witness(x: Any, y: Any) -> GeometricWitness | None:
-    """Return an explicit affine map carrying ``X`` onto ``Y``, or ``None``.
+def _line_order(points: ExactPoints, basis: tuple[int, ...]) -> list[int]:
+    first, second = basis
+    axis = 0 if points[first][0] != points[second][0] else 1
+    return sorted(range(len(points)), key=lambda index: points[index][axis])
 
-    Exact rational arithmetic throughout: no tolerance, no ``allclose``.  The final
-    comparison is equality of two sorted lists of rational pairs, which is an exact
-    statement about the two point *sets* and needs no correspondence guess.
+
+def _line_frame(points: ExactPoints, controls: tuple[int, ...]) -> ExactPoints:
+    first, last = (points[index] for index in controls)
+    dx, dy = last[0] - first[0], last[1] - first[1]
+    return (first, last, (first[0] - dy, first[1] + dx))
+
+
+class _BudgetExhausted(Exception):
+    pass
+
+
+def find_exact_affine_witness(
+    x: Any, y: Any, *, max_candidates: int = 100_000, seconds: float = 5.0
+) -> GeometricWitness | None:
+    """Find a witness, or return None. Use the verdict API to distinguish absence and UNKNOWN."""
+    return check_geometric_equivalence(x, y, max_candidates=max_candidates, seconds=seconds).witness
+
+
+def check_geometric_equivalence(
+    x: Any, y: Any, *, max_candidates: int = 100_000, seconds: float = 5.0
+) -> AffineEquivalenceVerdict:
+    """Decide invertible affine equivalence with exact coordinates and a cooperative deadline.
+
+    A candidate is one singleton translation, one line orientation, or one ordered
+    target triple. The deadline is checked during search and at input conversion and
+    sort boundaries. Budget exhaustion gives a non-exhaustive undecided verdict.
     """
-    witness, _ = _search_witness_with_count(x, y)
-    return witness
-
-
-def _search_witness_with_count(x: Any, y: Any) -> tuple[GeometricWitness | None, int]:
-    """The search itself, also reporting how many candidate maps were examined.
-
-    The count is not decoration: ``check_geometric_equivalence`` needs it to state that a
-    negative answer came from an *exhaustive* enumeration rather than a bounded one.
-    """
-    exact_x = _as_exact_points(x)
-    exact_y = _as_exact_points(y)
-    if len(exact_x) != len(exact_y) or not exact_x:
-        return None
-
-    control_x = _non_degenerate_triples(exact_x)
-    if not control_x:
-        return None
-    base = control_x[0]
-    base_points = (exact_x[base[0]], exact_x[base[1]], exact_x[base[2]])
-    target_multiset = sorted(exact_y)
+    if type(max_candidates) is not int or max_candidates < 0:
+        raise ValueError("max_candidates must be a nonnegative integer")
+    if type(seconds) not in (int, float) or not 0 <= seconds < math.inf:
+        raise ValueError("seconds must be finite and nonnegative")
+    started = time.monotonic()
     tried = 0
+    rank = None
 
-    for ordered in itertools.permutations(range(len(exact_y)), 3):
-        target_points = (exact_y[ordered[0]], exact_y[ordered[1]], exact_y[ordered[2]])
-        solved = solve_affine_from_three(base_points, target_points)
+    def check() -> None:
+        if time.monotonic() - started >= seconds:
+            raise _BudgetExhausted("cooperative time budget exhausted")
+
+    def begin_candidate() -> None:
+        nonlocal tried
+        check()
+        if tried >= max_candidates:
+            raise _BudgetExhausted("candidate budget exhausted")
         tried += 1
-        if solved is None:
-            continue
-        matrix, translation = solved
-        images = sorted(
-            (
-                matrix[0][0] * point[0] + matrix[0][1] * point[1] + translation[0],
-                matrix[1][0] * point[0] + matrix[1][1] * point[1] + translation[1],
+
+    try:
+        exact_x = _as_exact_points(x)
+        check()
+        exact_y = _as_exact_points(y)
+        if not exact_x or not exact_y:
+            raise ValueError("an image must be non-empty")
+        check()
+        if max_candidates == 0:
+            raise _BudgetExhausted("candidate budget exhausted")
+        n = len(exact_x)
+        index_x = set(exact_x)
+        index_y = {point: index for index, point in enumerate(exact_y)}
+        check()
+        if len(index_x) != n or len(index_y) != len(exact_y):
+            return AffineEquivalenceVerdict(
+                False, False, True, None, tried, "duplicate coordinates do not identify a unique point set"
             )
-            for point in exact_x
-        )
-        if images != target_multiset:
-            continue
-        mapping = _recover_mapping(exact_x, exact_y, matrix, translation)
-        if mapping is None:
-            continue
-        return (
-            GeometricWitness(
-                matrix=matrix,
-                translation=translation,
-                point_mapping=mapping,
-                control_triples=(base, ordered),
-                n_points=len(exact_x),
-            ),
-            tried,
-        )
-    return None, tried
+        if n != len(exact_y):
+            return AffineEquivalenceVerdict(False, True, False, None, tried, "cardinalities differ")
+        basis_x = _affine_basis(exact_x, check)
+        basis_y = _affine_basis(exact_y, check)
+        check()
+        if len(basis_x) != len(basis_y):
+            return AffineEquivalenceVerdict(False, True, False, None, tried, "affine ranks differ")
+        rank = len(basis_x) - 1
 
+        if rank == 0:
+            begin_candidate()
+            matrix = ((Fraction(1), Fraction(0)), (Fraction(0), Fraction(1)))
+            translation = (exact_y[0][0] - exact_x[0][0], exact_y[0][1] - exact_x[0][1])
+            witness = GeometricWitness(matrix, translation, {0: 0}, None, n, rank, ((0,), (0,)))
+            check()
+            return AffineEquivalenceVerdict(True, True, False, witness, tried, "singleton translation", rank, witness.control_points)
 
-def check_geometric_equivalence(x: Any, y: Any) -> AffineEquivalenceVerdict:
-    """Decide affine equivalence **without** any reference to the Kozlov code.
+        if rank == 1:
+            order_x = _line_order(exact_x, basis_x)
+            order_y = _line_order(exact_y, basis_y)
+            source_ids = (order_x[0], order_x[-1])
+            target_controls = ((order_y[0], order_y[-1]), (order_y[-1], order_y[0]))
+            source_frame = _line_frame(exact_x, source_ids)
+        else:
+            source_ids = basis_x
+            target_controls = itertools.permutations(range(n), 3)
+            source_frame = tuple(exact_x[index] for index in source_ids)
 
-    The verdict records whether the search was *exhaustive*, because
-    "no map was found" and "I proved no map exists" are different answers:
-
-    * when ``X`` has a non-degenerate triple, every candidate map is enumerated, so a
-      negative answer is a proof — ``exhaustive=True``;
-    * when all points are collinear there is no control triple to anchor the search, and the
-      route reports ``undecided`` rather than guessing.
-    """
-    exact_x = _as_exact_points(x)
-    exact_y = _as_exact_points(y)
-    if len(exact_x) != len(exact_y):
+        for target_ids in target_controls:
+            begin_candidate()
+            if rank == 1:
+                target_frame = _line_frame(exact_y, target_ids)
+            else:
+                target_frame = tuple(exact_y[index] for index in target_ids)
+            solved = solve_affine_from_three(source_frame, target_frame)
+            if solved is None:
+                continue
+            matrix, translation = solved
+            controls = (source_ids, target_ids)
+            mapping: dict[int, int] = {}
+            witness = GeometricWitness(matrix, translation, mapping, controls if rank == 2 else None, n, rank, controls)
+            # For rank one, testing the endpoint map on all points is equivalent to
+            # comparing the endpoint-normalized sequences in the selected order.
+            for source_index, point in enumerate(exact_x):
+                check()
+                target_index = index_y.get(witness.apply(point))
+                if target_index is None:
+                    break
+                mapping[source_index] = target_index
+            else:
+                check()
+                return AffineEquivalenceVerdict(
+                    True, True, False, witness, tried, "an invertible affine map reproduces Y", rank, controls
+                )
+        check()
         return AffineEquivalenceVerdict(
-            equivalent=False,
-            exhaustive=True,
-            undecided=False,
-            witness=None,
-            candidates_tried=0,
-            reason=f"cardinality differs: {len(exact_x)} vs {len(exact_y)}",
+            False, True, False, None, tried, "all admissible controls were tested without a match", rank
         )
-    controls = _non_degenerate_triples(exact_x)
-    if not controls:
-        return AffineEquivalenceVerdict(
-            equivalent=True,
-            exhaustive=False,
-            undecided=True,
-            witness=None,
-            candidates_tried=0,
-            reason=(
-                "every triple of X is degenerate, so there is no control triple to anchor the "
-                "search; this route does not cover 1-dimensional images"
-            ),
-        )
-
-    witness, tried = _search_witness_with_count(exact_x, exact_y)
-    if witness is not None:
-        return AffineEquivalenceVerdict(
-            equivalent=True,
-            exhaustive=True,
-            undecided=False,
-            witness=witness,
-            candidates_tried=tried,
-            reason="an affine map reproducing Y as a set was found; it can be re-verified in O(n)",
-        )
-    return AffineEquivalenceVerdict(
-        equivalent=False,
-        exhaustive=True,
-        undecided=False,
-        witness=None,
-        candidates_tried=tried,
-        reason=(
-            f"all {tried} ordered non-degenerate triples of Y were tried; none yields a map "
-            "reproducing X onto Y — a proof, not a search timeout"
-        ),
-    )
+    except _BudgetExhausted as error:
+        return AffineEquivalenceVerdict(False, False, True, None, tried, str(error), rank)

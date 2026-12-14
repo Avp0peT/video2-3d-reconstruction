@@ -45,7 +45,6 @@ from .model import (
     Triple,
 )
 from .exact import build_kozlov_image_code_exact
-from .validation import ExactPoints, _as_exact_points
 
 __all__ = [
     "KozlovCodeEquivalence",
@@ -131,6 +130,8 @@ class AffineEquivalenceResult:
     translation: tuple[Fraction, Fraction] | None
     control_triple: tuple[Triple, Triple] | None
     point_mapping: Mapping[int, int] | None
+    affine_rank: int | None = None
+    control_points: tuple[tuple[int, ...], tuple[int, ...]] | None = None
 
     def describe(self, lang: str = "zh") -> str:
         if self.undecided:
@@ -149,6 +150,8 @@ class AffineEquivalenceResult:
             "matrix": [[str(v) for v in row] for row in self.matrix] if self.matrix else None,
             "translation": [str(v) for v in self.translation] if self.translation else None,
             "point_mapping": dict(sorted(self.point_mapping.items())) if self.point_mapping else None,
+            "affine_rank": self.affine_rank,
+            "control_points": [list(indices) for indices in self.control_points] if self.control_points else None,
         }
 
 
@@ -601,176 +604,17 @@ def images_equivalent_by_code_exact(x: Any, y: Any, **kwargs: Any) -> KozlovCode
 
 
 # --------------------------------------------------------------------------- #
-# route 2: solve for an affine map (independent of the code)
-# --------------------------------------------------------------------------- #
-def _first_non_degenerate_triple(points: ExactPoints) -> tuple[int, int, int] | None:
-    from .exact import double_area
-
-    for triple in itertools.combinations(range(len(points)), 3):
-        i, j, k = triple
-        if double_area(points[i], points[j], points[k]) != 0:
-            return triple
-    return None
-
-
-def affine_equivalent_exact(x: Any, y: Any) -> AffineEquivalenceResult:
-    """Decide affine equivalence of two point **sets** by exact rational arithmetic.
-
-    Method: an affine map is determined by the image of any non-degenerate triple, so
-    fix one from ``x``, enumerate every ordered non-degenerate triple of ``y``, build
-    the map, and test whether the images of all of ``x`` reproduce ``y`` *as a
-    multiset*.  Working with :class:`~fractions.Fraction` throughout means the final
-    comparison is an exact equality, with no tolerance to argue about.
-
-    Scope, stated honestly: the method needs a non-degenerate triple, so an image whose
-    points are all collinear yields ``undecided`` rather than a guess.  (Such images
-    also have no code, so neither route covers them, and the specification says so.)
-    """
-    exact_x = _as_exact_points(x)
-    exact_y = _as_exact_points(y)
-    if len(exact_x) != len(exact_y):
-        return AffineEquivalenceResult(
-            False, False, f"cardinality differs: {len(exact_x)} vs {len(exact_y)}", None, None, None, None
-        )
-
-    control_x = _first_non_degenerate_triple(exact_x)
-    control_y = _first_non_degenerate_triple(exact_y)
-    if control_x is None or control_y is None:
-        return AffineEquivalenceResult(
-            True,
-            True,
-            "at least one image is fully collinear, so this geometric route (which needs a "
-            "non-degenerate control triple) does not apply",
-            None,
-            None,
-            None,
-            None,
-        )
-
-    i, j, k = control_x
-    base = (exact_x[i], exact_x[j], exact_x[k])
-    from .exact import double_area
-
-    target_multiset = sorted(exact_y)
-    for ordered in itertools.permutations(range(len(exact_y)), 3):
-        p, q, r = (exact_y[t] for t in ordered)
-        if double_area(p, q, r) == 0:
-            continue
-        matrix, translation = _affine_from_three(base, (p, q, r))
-        if matrix is None:
-            continue
-        images = sorted(_apply_exact(matrix, translation, point) for point in exact_x)
-        if images == target_multiset:
-            mapping = _match_exact(exact_x, exact_y, matrix, translation)
-            return AffineEquivalenceResult(
-                True,
-                False,
-                "an affine map reproducing Y as a set was found",
-                matrix,
-                translation,
-                (frozenset({i, j, k}), frozenset(ordered)),
-                mapping,
-            )
-
-    return AffineEquivalenceResult(
-        False,
-        False,
-        f"no affine map reproduces Y (all {len(exact_y) * (len(exact_y) - 1) * (len(exact_y) - 2)} "
-        "ordered triples of Y were tried)",
-        None,
-        None,
-        None,
-        None,
-    )
-
-
-def _affine_from_three(
-    source: Sequence[Sequence[Fraction]], target: Sequence[Sequence[Fraction]]
-) -> tuple[tuple[tuple[Fraction, Fraction], tuple[Fraction, Fraction]] | None, tuple[Fraction, Fraction] | None]:
-    """Solve ``M u = du`` and ``M v = dv`` for the 2x2 matrix ``M``, exactly.
-
-    With ``u = s_1 - s_0``, ``v = s_2 - s_0`` (columns of ``U``) and ``du``, ``dv`` the
-    corresponding target differences (columns of ``D``), the map is ``M = D U^{-1}``:
-
-        M = D U^{-1} = (1/det U) [[du0, dv0], [du1, dv1]] [[v1, -v0], [-u1, u0]]
-
-    giving the four entries written out below.  Getting this transpose/companion
-    pattern wrong is easy and, historically, silent — so the function **verifies its own
-    output** by applying it to ``u`` and ``v`` before returning.  That check is O(1) and
-    turns a whole class of quiet sign/transpose errors into a loud assertion.
-    """
-    u = (source[1][0] - source[0][0], source[1][1] - source[0][1])
-    v = (source[2][0] - source[0][0], source[2][1] - source[0][1])
-    du = (target[1][0] - target[0][0], target[1][1] - target[0][1])
-    dv = (target[2][0] - target[0][0], target[2][1] - target[0][1])
-
-    det = u[0] * v[1] - u[1] * v[0]
-    if det == 0:
-        return None, None
-
-    m00 = Fraction(du[0] * v[1] - dv[0] * u[1], det)
-    m01 = Fraction(dv[0] * u[0] - du[0] * v[0], det)
-    m10 = Fraction(du[1] * v[1] - dv[1] * u[1], det)
-    m11 = Fraction(dv[1] * u[0] - du[1] * v[0], det)
-    matrix = ((m00, m01), (m10, m11))
-
-    # self-check: the solved matrix must reproduce both spanning vectors exactly
-    assert (m00 * u[0] + m01 * u[1], m10 * u[0] + m11 * u[1]) == du, (  # noqa: S101
-        "affine solve failed to reproduce the first spanning vector"
-    )
-    assert (m00 * v[0] + m01 * v[1], m10 * v[0] + m11 * v[1]) == dv, (  # noqa: S101
-        "affine solve failed to reproduce the second spanning vector"
-    )
-
-    translation = (
-        target[0][0] - (m00 * source[0][0] + m01 * source[0][1]),
-        target[0][1] - (m10 * source[0][0] + m11 * source[0][1]),
-    )
-    return matrix, translation
-
-
-def _apply_exact(
-    matrix: tuple[tuple[Fraction, Fraction], tuple[Fraction, Fraction]],
-    translation: tuple[Fraction, Fraction],
-    point: Sequence[Fraction],
-) -> tuple[Fraction, Fraction]:
-    return (
-        matrix[0][0] * point[0] + matrix[0][1] * point[1] + translation[0],
-        matrix[1][0] * point[0] + matrix[1][1] * point[1] + translation[1],
-    )
-
-
-def _match_exact(
-    exact_x: ExactPoints,
-    exact_y: ExactPoints,
-    matrix: tuple[tuple[Fraction, Fraction], tuple[Fraction, Fraction]],
-    translation: tuple[Fraction, Fraction],
-) -> dict[int, int] | None:
-    """Recover the induced bijection (``None`` when it is ambiguous)."""
-    remaining = list(range(len(exact_y)))
-    mapping: dict[int, int] = {}
-    for index, point in enumerate(exact_x):
-        image = _apply_exact(matrix, translation, point)
-        hits = [t for t in remaining if exact_y[t] == image]
-        if not hits:
-            return None
-        if len(hits) > 1:
-            return None  # duplicate coordinates: the correspondence is not unique
-        mapping[index] = hits[0]
-        remaining.remove(hits[0])
-    return mapping
-
-
-# --------------------------------------------------------------------------- #
 # cross-check
 # --------------------------------------------------------------------------- #
 def cross_check_exact(x: Any, y: Any, **kwargs: Any) -> dict[str, Any]:
     """Run **both** routes and report whether they agree.
 
     The agreement is not a tautology: the two routes share no code path beyond the
-    input coordinates, so a disagreement means one of them is wrong.  Any result of
-    this function carries ``routes_agree``, and theorem 1 predicts it is ``True`` on
-    the general-position domain.
+    input validation. A disagreement is an implementation contradiction only when
+    both routes decide within the theorem's general-position domain. This entry
+    constructs the area code first: use the geometric API directly for collinear
+    inputs. ``kwargs`` configure the code route; geometry uses its default budget.
+    An undecided route produces ``routes_agree=None``.
     """
     code_result = images_equivalent_by_code_exact(x, y, **kwargs)
     geometry_result = affine_equivalent_exact(x, y)
@@ -826,7 +670,6 @@ def _product_of_permutations(
 #: later refactor that quietly makes the two routes share machinery fails a test instead of
 #: silently destroying the cross-check.
 GEOMETRIC_ROUTE_DEPENDENCIES = (
-    "kozlov_lab.geometry.affine_frame.signed_double_area",
     "kozlov_lab.coding.validation._as_exact_points",
 )
 
@@ -877,7 +720,9 @@ def kozlov_codes_equivalent(
     )
 
 
-def affine_equivalent_exact(x: Any, y: Any) -> "AffineEquivalenceResult":
+def affine_equivalent_exact(
+    x: Any, y: Any, *, max_candidates: int = 100_000, seconds: float = 5.0
+) -> AffineEquivalenceResult:
     """Geometric route, delegating to :mod:`kozlov_lab.coding.geometric`.
 
     Kept as a forwarding function so existing callers keep working while the implementation
@@ -887,14 +732,17 @@ def affine_equivalent_exact(x: Any, y: Any) -> "AffineEquivalenceResult":
     """
     from .geometric import check_geometric_equivalence
 
-    verdict = check_geometric_equivalence(x, y)
+    verdict = check_geometric_equivalence(x, y, max_candidates=max_candidates, seconds=seconds)
     witness = verdict.witness
+    triples = witness.control_triples if witness else None
     return AffineEquivalenceResult(
         equivalent=verdict.equivalent,
         undecided=verdict.undecided,
         reason=verdict.reason,
         matrix=witness.matrix if witness else None,
         translation=witness.translation if witness else None,
-        control_triple=None if witness is None else (frozenset(witness.control_triples[0]), frozenset(witness.control_triples[1])),
+        control_triple=(frozenset(triples[0]), frozenset(triples[1])) if triples else None,
         point_mapping=None if witness is None else witness.point_mapping,
+        affine_rank=verdict.affine_rank,
+        control_points=verdict.control_points,
     )
